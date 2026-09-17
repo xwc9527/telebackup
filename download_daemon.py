@@ -215,8 +215,33 @@ class DaemonWatchdog:
 
         finally:
             # 步骤4：退出进程（无论如何）
+            #
+            # [FIX-2026-09-14-WATCHDOG-SIGKILL-WINDOWS] 之前这里用
+            # `os.kill(os.getpid(), signal.SIGKILL)` 强制退出进程。SIGKILL
+            # 是 POSIX 专属信号，Windows 的 signal 模块根本没有这个属性，
+            # 调用会直接抛出 AttributeError:
+            #   module 'signal' has no attribute 'SIGKILL'
+            #
+            # 由于这行代码在 finally 块内、且没有被 try/except 包裹，这个
+            # AttributeError 会一路抛出 _graceful_suicide()，被 monitor()
+            # 外层的 `except Exception` 捕获、记录为 "[Watchdog] 监控异常"
+            # 后继续循环——但 self.dead 从未被设为 True，也从未真正调用
+            # os._exit/sys.exit 退出进程，导致 monitor() 的 while 循环
+            # 永远不会停止：每隔 check_interval 秒就重新判定"IPC断连超时"，
+            # 再次尝试 SIGKILL 自杀，再次抛出同样的 AttributeError，如此
+            # 无限循环——daemon 进程实际上变成了一个永远杀不死、每隔几秒
+            # 打印同一组日志的僵尸进程，必须手动在任务管理器里结束进程。
+            #
+            # 改用 os._exit()：这是唯一在 POSIX 和 Windows 上都保证立即终止
+            # 进程、且不能被任何异常处理器拦截或被 asyncio 取消的方式
+            # （不同于 sys.exit()，后者只是抛出 SystemExit，可能只取消当前
+            # 协程/任务而不会真正终止进程）。这里选用退出码 1
+            # 表示"非正常路径下的自我终止"。此调用之前的所有清理步骤
+            # （保存 checkpoint、关闭 daemon_core、关闭 IPC）均已在上面的
+            # try 块中尽力完成，os._exit() 只是确保无论如何都不会卡在
+            # 一个杀不掉自己的僵尸循环里。
             logger.critical("[Watchdog] Daemon进程即将退出")
-            os.kill(os.getpid(), signal.SIGKILL)
+            os._exit(1)
 
     def stop(self):
         """停止监控"""
@@ -247,14 +272,32 @@ class SignalHandler:
 
 
 # ==================== 日志配置 ====================
-def setup_logging(account_id: str, log_level: str, log_file_override: str = None):
+def setup_logging(
+    account_id: str,
+    log_level: str,
+    log_file_override: str = None,
+    console_log_level: str = None,
+):
     """
     设置daemon日志
 
     Args:
         account_id: 账号ID（用于日志文件名）
-        log_level: 日志级别（DEBUG/INFO/WARNING/ERROR）
+        log_level: 日志级别（DEBUG/INFO/WARNING/ERROR），同时作为文件和
+            （在 console_log_level 未指定时）控制台处理器的级别
         log_file_override: 统一日志文件路径（与主进程共享），为 None 时使用独立文件
+        console_log_level: [FIX-2026-09-14-DECOUPLE-CONSOLE-LOG-LEVEL]
+            可选，单独控制控制台处理器的级别，与文件处理器的级别（始终为
+            log_level）解耦。为 None 时保持原有行为——控制台和文件使用同一个
+            级别。
+
+            这个参数存在的原因：宿主应用（例如以 frozen 模式运行、且自身
+            stdout 会被外部 GUI 捕获显示的 KKAFIO）可能希望 daemon 把完整
+            细节写入日志文件（便于事后排查问题），但完全不想让这些内容出现
+            在自己的控制台/界面上——此前 log_level 同时控制两者，没有办法
+            单独做到"文件详细、控制台安静（甚至完全静音）"。传入
+            "CRITICAL"（比默认可能触发的最高级别日志还高）等效于完全关闭
+            控制台输出，同时文件仍完整记录。
     """
     # 创建logs目录
     os.makedirs("logs", exist_ok=True)
@@ -271,11 +314,17 @@ def setup_logging(account_id: str, log_level: str, log_file_override: str = None
     )
     date_format = "%Y-%m-%d %H:%M:%S"
 
-    # 配置root logger
+    # 配置root logger：级别必须保持足够宽松（取 log_level 和
+    # console_log_level 中较低的一个），否则记录还没到 handler 过滤这一步，
+    # 就已经被 logger 自身的级别挡掉了——文件 handler 也会一并收不到。
     root_logger = logging.getLogger()
-    root_logger.setLevel(getattr(logging, log_level))
+    _effective_levels = [getattr(logging, log_level)]
+    if console_log_level:
+        _effective_levels.append(getattr(logging, console_log_level))
+    root_logger.setLevel(min(_effective_levels))
 
-    # 文件处理器（追加模式，与主进程共享）
+    # 文件处理器（追加模式，与主进程共享）——始终使用 log_level，不受
+    # console_log_level 影响。
     file_handler = logging.FileHandler(log_file, encoding='utf-8')
     file_handler.setLevel(getattr(logging, log_level))
     file_handler.setFormatter(
@@ -283,12 +332,15 @@ def setup_logging(account_id: str, log_level: str, log_file_override: str = None
     )
     root_logger.addHandler(file_handler)
 
-    # 控制台处理器
+    # 控制台处理器——若指定了 console_log_level 则单独使用它，
+    # 否则回退到原有行为（与 log_level 一致）。
     # [FIX-2026-02-01] Ensure stdio can encode unicode logs on Windows GBK consoles.
     # This prevents UnicodeEncodeError when log lines contain non-ASCII symbols.
     _ensure_utf8_stdio()
     console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setLevel(getattr(logging, log_level))
+    console_handler.setLevel(
+        getattr(logging, console_log_level) if console_log_level else getattr(logging, log_level)
+    )
     console_handler.setFormatter(
         logging.Formatter(log_format, datefmt=date_format)
     )
@@ -353,6 +405,16 @@ def parse_arguments():
     )
 
     parser.add_argument(
+        '--console-log-level',
+        default=None,
+        help=(
+            '[FIX-2026-09-14-DECOUPLE-CONSOLE-LOG-LEVEL] 单独指定控制台'
+            '日志级别，与 --log-level 解耦（文件日志始终使用 --log-level）。'
+            '默认与 --log-level 相同。'
+        )
+    )
+
+    parser.add_argument(
         '--api-id',
         type=int,
         required=True,
@@ -369,36 +431,65 @@ def parse_arguments():
 
 
 # ==================== 主函数 ====================
-async def daemon_main():
+async def daemon_main(
+    session: str,
+    account_id: str,
+    ipc_socket: str,
+    api_id: int,
+    api_hash: str,
+    log_level: str = "INFO",
+    watchdog_timeout: int = 60,
+    log_file: Optional[str] = None,
+    console_log_level: Optional[str] = None,
+):
     """
     Daemon主函数
 
     流程：
-    1. 解析命令行参数
-    2. 初始化日志
-    3. 导入依赖模块
-    4. 建立IPC连接
-    5. 启动Daemon核心
-    6. 启动Watchdog监控
-    7. 处理信号
-    8. 等待关闭
-    """
-    # 步骤1：解析参数
-    args = parse_arguments()
+    1. 初始化日志
+    2. 导入依赖模块
+    3. 建立IPC连接
+    4. 启动Daemon核心
+    5. 启动Watchdog监控
+    6. 处理信号
+    7. 等待关闭
 
-    # 步骤2：初始化日志
-    setup_logging(args.account_id, args.log_level, log_file_override=args.log_file)
+    [FIX-2026-09-13-FROZEN-DAEMON-ENTRYPOINT] 此前该函数内部直接调用
+    parse_arguments() 读取 sys.argv，只能通过命令行 `python download_daemon.py
+    --session ... --account-id ...` 的方式启动。这在 PyInstaller 打包后的
+    宿主应用中会失效：sys.executable 此时指向宿主自身编译出的 exe（而非通用
+    Python 解释器），该 exe 有自己的 argparse 子命令体系，把
+    download_daemon.py 的路径当成第一个位置参数传进去只会触发宿主 exe 自身
+    的 "invalid choice" 用法错误，daemon 进程根本不会真正启动，IPC 端口上
+    也就永远没有东西在监听（对应 [WinError 1225] The remote computer refused
+    the network connection）。
+    现在 daemon_main() 直接接受显式参数，不再耦合于 argparse/sys.argv，
+    这样宿主应用可以在 frozen 模式下通过 multiprocessing.Process 直接调用
+    run_daemon_process()（见下）以编程方式启动 daemon，完全绕开
+    "用 sys.executable 执行一个 .py 脚本路径" 这个在 frozen 场景下站不住脚的
+    假设。命令行调用方式（main() / parse_arguments()）保持完全不变，
+    仅作为在此基础上的一层薄封装。
+
+    console_log_level: [FIX-2026-09-14-DECOUPLE-CONSOLE-LOG-LEVEL] 见
+    setup_logging() 的文档字符串。为 None 时保持原有行为不变。
+    """
+    # 初始化日志
+    setup_logging(
+        account_id, log_level,
+        log_file_override=log_file,
+        console_log_level=console_log_level,
+    )
 
     logger.info("=" * 60)
     logger.info("Daemon进程启动")
     logger.info("=" * 60)
-    logger.info(f"[Init] 账号ID: {args.account_id}")
-    logger.info(f"[Init] Session路径: {args.session}")
-    logger.info(f"[Init] IPC路径: {args.ipc_socket}")
-    logger.info(f"[Init] Watchdog超时: {args.watchdog_timeout}秒")
+    logger.info(f"[Init] 账号ID: {account_id}")
+    logger.info(f"[Init] Session路径: {session}")
+    logger.info(f"[Init] IPC路径: {ipc_socket}")
+    logger.info(f"[Init] Watchdog超时: {watchdog_timeout}秒")
 
     try:
-        # 步骤3：导入依赖模块
+        # 步骤1：导入依赖模块
         logger.info("[Init] 导入依赖模块...")
         from download_ipc import IPCChannel
         from download_event_bus import EventBus
@@ -426,63 +517,130 @@ async def daemon_main():
                 def request_shutdown(self):
                     self.shutdown_requested = True
 
-        # 步骤4：建立IPC连接
+        # 步骤2：建立IPC连接
         logger.info("[Init] 建立IPC连接...")
         # 判断是否为socket路径或TCP端口
-        if args.ipc_socket.isdigit():
+        if ipc_socket.isdigit():
             # TCP端口
-            ipc = IPCChannel(tcp_port=int(args.ipc_socket))
+            ipc = IPCChannel(tcp_port=int(ipc_socket))
         else:
             # Unix socket路径
-            ipc = IPCChannel(socket_path=args.ipc_socket)
+            ipc = IPCChannel(socket_path=ipc_socket)
 
         # 连接为服务端（等待主进程客户端连接）
         await ipc.connect(is_server=True)
         logger.info("[Init] IPC服务端已启动，等待主进程连接...")
 
-        # 步骤5：初始化EventBus
+        # 步骤3：初始化EventBus
         event_bus = EventBus()
         logger.info("[Init] 事件总线已初始化")
 
-        # 步骤6：初始化Daemon核心
+        # 步骤4：初始化Daemon核心
         logger.info("[Init] 初始化Daemon核心...")
         daemon_core = DaemonCore(
-            session_path=args.session,
-            account_id=args.account_id,
+            session_path=session,
+            account_id=account_id,
             ipc_channel=ipc,
             event_bus=event_bus,
-            api_id=args.api_id,
-            api_hash=args.api_hash
+            api_id=api_id,
+            api_hash=api_hash
         )
 
-        # 步骤7：初始化看门狗
+        # 步骤5：初始化看门狗
         watchdog = DaemonWatchdog(
             ipc_channel=ipc,
             daemon_core=daemon_core,
-            timeout=args.watchdog_timeout
+            timeout=watchdog_timeout
         )
 
-        # 步骤8：设置信号处理器
+        # 步骤6：设置信号处理器
         signal_handler = SignalHandler(daemon_core)
         signal.signal(signal.SIGTERM, signal_handler.handle_sigterm)
         signal.signal(signal.SIGINT, signal_handler.handle_sigint)
+
+        # [FIX-2026-09-14-IGNORE-BROADCAST-CTRL-BREAK] 在 Windows 上，daemon
+        # 是通过 multiprocessing.Process 由宿主应用（例如 frozen 模式下的
+        # KKAFIO CLI）内部启动的。默认情况下，除非子进程显式使用了
+        # CREATE_NEW_PROCESS_GROUP 单独建组，否则它会加入其父进程所在的
+        # 控制台进程组——这意味着，如果宿主应用的 GUI 外壳（例如 MXU）为了
+        # 实现"优雅停止"而向宿主进程广播 CTRL_BREAK_EVENT，这个信号事件也会
+        # 一并广播到本 daemon 进程。
+        #
+        # 如果不特殊处理，daemon 在没有为 SIGBREAK 注册任何处理器的情况下，
+        # 会被 Windows 的默认行为直接终止——不会运行任何 Python 清理代码
+        # （不会断开 TelegramClient、不会保存 checkpoint、不会走
+        # DaemonCore.shutdown()），效果等同于一次没有任何预警的强制杀死，
+        # 这恰恰是我们花了大量精力才修好的"优雅关闭"流程本应避免的情况。
+        #
+        # 正确的关闭方式应该只有一条路径：宿主进程捕获到同一个
+        # CTRL_BREAK_EVENT 后，通过已有的 IPC 通道发送正式的
+        # SHUTDOWN_REQUEST（宿主侧的信号处理見 kkafio_cli.py 的
+        # install_graceful_stop_handler()）——这样 daemon 才能走完整套已经
+        # 验证过的优雅关闭流程（取消进行中的下载、保存 checkpoint、断开
+        # TelegramClient、清理 DC 连接池），而不是被同一个广播信号原地打断。
+        #
+        # 因此这里显式忽略 SIGBREAK，让 daemon 只响应 IPC 层面的
+        # SHUTDOWN_REQUEST（以及自身 Watchdog 在 IPC 意外断连时的兜底自杀，
+        # 这套逻辑本身不依赖 SIGBREAK，不受影响）。
+        if sys.platform == "win32" and hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, signal.SIG_IGN)
+
         logger.info("[Init] 信号处理器已注册")
 
         logger.info("=" * 60)
         logger.info("Daemon初始化完成，启动主循环")
         logger.info("=" * 60)
 
-        # 步骤9：并发运行daemon核心和watchdog监控
+        # 步骤7：并发运行daemon核心和watchdog监控
+        #
+        # [FIX-2026-09-14-WATCHDOG-EARLY-STOP] 之前这里用
+        # `asyncio.gather(daemon_core.run(), watchdog.monitor(),
+        # return_exceptions=True)`。gather() 会等到*两个*任务都结束才返回
+        # ——但 daemon_core.run() 在优雅关闭（收到 SHUTDOWN_REQUEST）时几乎
+        # 立刻就会退出主循环返回，而 watchdog.monitor() 是一个完全独立的
+        # `while not self.dead:` 循环，没有任何机制知道 daemon_core 已经
+        # 关闭。self.dead 只会在 watchdog 自己判定"IPC断连超过60秒"、真正
+        # 触发自杀时才会被设为 True。
+        #
+        # 结果：即便 daemon_core 一侧已经优雅关闭完毕，gather() 仍会继续
+        # 等待 watchdog.monitor()，而 watchdog 会继续按 5 秒一次的频率轮询
+        # 那个即将被关闭的 IPC 连接，直到最多 60 秒后才会自行判定超时、
+        # 触发自杀退出——也就是说，一次"优雅关闭"实际上会让进程在后台
+        # 多挂起长达 60 秒，才会真正退出。
+        #
+        # 现在改用 asyncio.wait(..., return_when=FIRST_COMPLETED)：
+        # daemon_core.run() 和 watchdog.monitor() 任意一个先结束，就立刻
+        # 取消另一个并继续走后面的关闭流程，不再等待 watchdog 自己按超时
+        # 退出。
+        tasks = [
+            asyncio.create_task(daemon_core.run(), name="daemon_core.run"),
+            asyncio.create_task(watchdog.monitor(), name="watchdog.monitor"),
+        ]
         try:
-            await asyncio.gather(
-                daemon_core.run(),
-                watchdog.monitor(),
-                return_exceptions=True
+            done, pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED
             )
+
+            # 确保 watchdog 内部状态也标记为已停止（即便它不是先结束的那个）
+            watchdog.stop()
+
+            for t in pending:
+                t.cancel()
+            if pending:
+                # 等待被取消的任务真正退出，吞掉预期中的 CancelledError
+                await asyncio.wait(pending)
+
+            for t in done:
+                exc = t.exception() if not t.cancelled() else None
+                if exc:
+                    logger.error(
+                        f"[Error] 主循环异常 ({t.get_name()}): {exc}",
+                        exc_info=exc,
+                    )
         except Exception as e:
             logger.error(f"[Error] 主循环异常: {e}", exc_info=True)
 
-        # 步骤10：优雅关闭
+        # 步骤8：优雅关闭
         logger.info("[Shutdown] 关闭Daemon...")
         await daemon_core.shutdown()
         await ipc.close()
@@ -525,20 +683,118 @@ def _install_crash_logger():
     sys.excepthook = _crash_hook
 
 
-# ==================== 进程入口 ====================
+# ==================== 进程入口（命令行方式，行为保持不变） ====================
 def main():
-    """进程入口点"""
+    """进程入口点（命令行方式：`python download_daemon.py --session ... `）"""
     _install_crash_logger()
     try:
-        # 运行async main函数
-        asyncio.run(daemon_main())
+        # 解析命令行参数，转换为 daemon_main() 的显式参数
+        args = parse_arguments()
+        asyncio.run(daemon_main(
+            session=args.session,
+            account_id=args.account_id,
+            ipc_socket=args.ipc_socket,
+            api_id=args.api_id,
+            api_hash=args.api_hash,
+            log_level=args.log_level,
+            watchdog_timeout=args.watchdog_timeout,
+            log_file=args.log_file,
+            console_log_level=args.console_log_level,
+        ))
         sys.exit(0)
 
     except KeyboardInterrupt:
         logger.warning("[Shutdown] 用户中断")
         sys.exit(0)
 
+    except SystemExit:
+        # [FIX-2026-09-14-SPURIOUS-FATAL-ON-CLEAN-EXIT] 上面 sys.exit(0)
+        # 自己触发的 SystemExit 会先经过这里——必须原样放行，否则会被下面
+        # 的 `except BaseException` 当成"未处理的异常"捕获（SystemExit 本
+        # 身就是 BaseException 的子类）。放行前不做任何事，这样无论
+        # sys.exit() 是在这个 try 块的哪一处被调用的（正常完成后的
+        # sys.exit(0)，还是别处传播上来的其他退出码），都能保留其原本的
+        # 退出码，不会被这里错误地改写。
+        raise
+
     except BaseException as e:
+        # [FIX-2026-09-14-SPURIOUS-FATAL-ON-CLEAN-EXIT] 修复前，这里会捕获
+        # 到上面 `sys.exit(0)` 自己抛出的 SystemExit(0)（因为没有先单独
+        # 处理 SystemExit，而 SystemExit 正是 BaseException 的子类），
+        # 导致每一次完全正常、优雅关闭的运行都会：
+        #   1) 打印一条误导性的 "[Fatal] 未处理的异常: 0" CRITICAL 日志，
+        #      看起来像是出错了，实际只是进程按预期退出；
+        #   2) 用这里的 sys.exit(1) 覆盖掉原本的 sys.exit(0)，导致进程
+        #      退出码永远是 1（失败），即使一切都成功完成——这会破坏任何
+        #      依赖退出码判断成功/失败的上层逻辑。
+        # 加上前面的 `except SystemExit: raise` 后，这里只会捕获真正意外
+        # 的异常（例如 daemon_main() 内部未被捕获的其他 BaseException），
+        # 行为符合这条日志本身的语义。
+        logger.critical(f"[Fatal] 未处理的异常: {e}", exc_info=True)
+        sys.exit(1)
+
+
+# ==================== 进程入口（编程方式，供 multiprocessing.Process 使用） ====================
+def run_daemon_process(
+    session: str,
+    account_id: str,
+    ipc_socket: str,
+    api_id: int,
+    api_hash: str,
+    log_level: str = "INFO",
+    watchdog_timeout: int = 60,
+    log_file: Optional[str] = None,
+    console_log_level: Optional[str] = None,
+) -> None:
+    """
+    [FIX-2026-09-13-FROZEN-DAEMON-ENTRYPOINT] Daemon 的“编程方式”入口点。
+
+    与 main() 唯一的区别是：不经过 argparse / sys.argv，而是直接接收显式
+    参数。这是一个模块级、可被 pickle 的普通函数，因此可以直接作为
+    `multiprocessing.Process(target=run_daemon_process, kwargs={...})` 的
+    target 使用——这正是宿主应用在 PyInstaller frozen 模式下启动 daemon 所
+    需要的方式：frozen 场景下 sys.executable 指向宿主自身编译出的 exe，而不
+    是通用 Python 解释器，因此不能再用
+    `subprocess.Popen([sys.executable, "download_daemon.py", ...])`
+    这种“把脚本路径当命令行参数丢给解释器”的方式启动 daemon；而
+    multiprocessing.Process 在 spawn 模式下会正确地重新执行宿主自身的 exe
+    并在子进程中直接调用这里指定的 Python 函数，完全不依赖 argparse 或者
+    “某个 .py 文件路径”这种在 frozen 环境下已经失效的假设。
+
+    命令行方式（main()）行为不受任何影响，两者内部都只是薄封装，最终都调用
+    同一个 daemon_main()。
+
+    console_log_level: [FIX-2026-09-14-DECOUPLE-CONSOLE-LOG-LEVEL] 见
+    setup_logging() 的文档字符串。为 None 时保持原有行为不变（控制台与
+    文件使用同一个 log_level）。
+    """
+    _install_crash_logger()
+    try:
+        asyncio.run(daemon_main(
+            session=session,
+            account_id=account_id,
+            ipc_socket=ipc_socket,
+            api_id=api_id,
+            api_hash=api_hash,
+            log_level=log_level,
+            watchdog_timeout=watchdog_timeout,
+            log_file=log_file,
+            console_log_level=console_log_level,
+        ))
+        sys.exit(0)
+
+    except KeyboardInterrupt:
+        logger.warning("[Shutdown] 用户中断")
+        sys.exit(0)
+
+    except SystemExit:
+        # [FIX-2026-09-14-SPURIOUS-FATAL-ON-CLEAN-EXIT] 见 main() 中同名注释：
+        # 必须原样放行 sys.exit(0) 自己触发的 SystemExit，否则会被下面的
+        # `except BaseException` 误当成"未处理的异常"捕获并覆盖退出码。
+        raise
+
+    except BaseException as e:
+        # [FIX-2026-09-14-SPURIOUS-FATAL-ON-CLEAN-EXIT] 见 main() 中同名注释。
         logger.critical(f"[Fatal] 未处理的异常: {e}", exc_info=True)
         sys.exit(1)
 

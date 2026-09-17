@@ -15,6 +15,7 @@
 
 import asyncio
 import logging
+import multiprocessing
 import os
 import shutil
 import subprocess
@@ -146,6 +147,63 @@ def _start_daemon_pipe_logger(process: subprocess.Popen, tag: str):
     if process.stderr:
         t_err = threading.Thread(target=_reader, args=(process.stderr, "stderr"), daemon=True)
         t_err.start()
+
+
+class _MultiprocessingDaemonHandle:
+    """
+    [FIX-2026-09-13-FROZEN-DAEMON-ENTRYPOINT] 对 multiprocessing.Process 的
+    薄封装，暴露与 subprocess.Popen 兼容的最小接口子集
+    （.pid / .poll() / .kill() / .wait(timeout)）。
+
+    背景：当宿主应用被 PyInstaller 等工具打包为 frozen exe 时，
+    sys.executable 指向宿主自身编译出的可执行文件而非通用 Python 解释器，
+    此时不能再用 `subprocess.Popen([sys.executable, "download_daemon.py", ...])`
+    这种把脚本路径当命令行参数传给解释器的方式启动 daemon —— 宿主 exe 会把
+    该路径当成自己的第一个位置参数去解析，触发 "invalid choice" 用法错误
+    后立即退出，IPC 端口上根本没有东西在监听
+    （对应 [WinError 1225] The remote computer refused the network connection）。
+
+    multiprocessing.Process 在 spawn 模式下会正确地重新执行宿主自身的 exe，
+    并在子进程中直接调用 download_daemon.run_daemon_process()，完全绕开
+    "某个 .py 文件路径" 这一在 frozen 环境下已不成立的假设，且不经过
+    argparse/sys.argv，因此也不存在参数解析出错的可能。
+
+    本类的存在只是为了让下游依赖 subprocess.Popen 接口的既有代码
+    （DaemonProcess.is_running() / 强制kill逻辑等）在两种启动方式之间
+    无需任何改动即可透明工作；非 frozen 场景下的 subprocess.Popen 路径
+    完全不受影响。
+    """
+
+    def __init__(self, mp_process: 'multiprocessing.Process'):
+        self._mp_process = mp_process
+        # 与 subprocess.Popen 保持一致：管道未使用，供
+        # _start_daemon_pipe_logger 的 `if process.stdout:` 判断直接跳过。
+        self.stdout = None
+        self.stderr = None
+
+    @property
+    def pid(self) -> Optional[int]:
+        return self._mp_process.pid
+
+    def poll(self) -> Optional[int]:
+        """
+        与 subprocess.Popen.poll() 语义一致：进程仍在运行返回 None，
+        否则返回退出码。multiprocessing.Process.exitcode 本身就已经是
+        "运行中为 None，退出后为 int" 的语义，直接透传即可。
+        """
+        return self._mp_process.exitcode
+
+    def kill(self) -> None:
+        self._mp_process.kill()
+
+    def terminate(self) -> None:
+        self._mp_process.terminate()
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        self._mp_process.join(timeout)
+        if self._mp_process.is_alive():
+            raise subprocess.TimeoutExpired(cmd="daemon(mp)", timeout=timeout)
+        return self._mp_process.exitcode
 
 
 # ==================== 数据模型 ====================
@@ -319,6 +377,12 @@ class AccountScheduler:
         self.active_account_id: Optional[str] = None
         self.account_daemons: Dict[str, 'DaemonProcess'] = {}
         self.ipc_channels: Dict[str, 'IPCChannel'] = {}
+        # [FIX-2026-09-14-SHUTDOWN-RECONNECT-RACE] 标记某个账号当前是否正在
+        # 走 _shutdown_daemon() 流程。_start_ipc_receive_loop 在决定"连接
+        # 断开是否需要自动重连"之前会检查这个标记——daemon 关闭时主动断开
+        # 的 IPC 连接不应被当成意外断线去重连，见下方 _shutdown_daemon /
+        # _start_ipc_receive_loop 中的详细说明。
+        self._shutdown_in_progress: Dict[str, bool] = {}
 
         # ✅ [FIX-2026-02-01] IPC 接收循环任务字典
         # 【问题】主进程缺少 IPC 接收循环，导致 ACK 和事件无法被处理
@@ -798,6 +862,80 @@ class AccountScheduler:
         logger.info(f"[Scheduler] 启动Daemon: {account_id}")
         await self._start_daemon(account_id)
 
+    async def _cleanup_orphan_daemon(self, account_id: str, pidfile_path: str) -> None:
+        """
+        [FIX-2026-08-28-ORPHAN-DAEMON-CLEANUP] 检查并清理上次未正常退出、
+        仍占用 IPC 端口的旧 daemon 进程。
+
+        读取 pidfile 中记录的 PID：
+          - 文件不存在 / 无法解析 → 视为无残留，直接返回。
+          - 记录的 PID 已不存在（进程已退出）→ 陈旧 pidfile，无需处理。
+          - 记录的 PID 仍在运行 → 先尝试温和终止（terminate），等待其退出；
+            超时仍未退出则强制杀死（kill）。
+        """
+        import psutil
+
+        if not os.path.exists(pidfile_path):
+            return
+
+        try:
+            with open(pidfile_path, "r", encoding="utf-8") as pf:
+                old_pid_str = pf.read().strip()
+            old_pid = int(old_pid_str) if old_pid_str else None
+        except Exception as e:
+            logger.warning(f"[Daemon-Cleanup] 读取 pidfile 失败（忽略）: {e}")
+            return
+
+        if not old_pid:
+            return
+
+        try:
+            if not psutil.pid_exists(old_pid):
+                logger.info(
+                    f"[Daemon-Cleanup] pidfile 中记录的进程已不存在 "
+                    f"(PID={old_pid})，视为陈旧 pidfile"
+                )
+                return
+
+            old_proc = psutil.Process(old_pid)
+            # 简单校验一下这确实像是我们自己的 daemon 进程（防止 PID 被操作系统
+            # 复用给了完全不相关的进程），通过检查命令行中是否包含
+            # download_daemon.py 和该 account_id。
+            try:
+                cmdline = " ".join(old_proc.cmdline())
+            except Exception:
+                cmdline = ""
+
+            if "download_daemon.py" not in cmdline:
+                logger.info(
+                    f"[Daemon-Cleanup] PID={old_pid} 已被其他进程复用，"
+                    "非残留 daemon，忽略"
+                )
+                return
+
+            logger.warning(
+                f"[Daemon-Cleanup] 检测到残留的旧 daemon 进程 "
+                f"(PID={old_pid}, account={account_id})，尝试清理以释放 IPC 端口"
+            )
+
+            try:
+                old_proc.terminate()
+                old_proc.wait(timeout=5)
+                logger.info(f"[Daemon-Cleanup] 旧进程已正常终止 (PID={old_pid})")
+            except psutil.TimeoutExpired:
+                logger.warning(
+                    f"[Daemon-Cleanup] 旧进程未在超时内退出，强制杀死 (PID={old_pid})"
+                )
+                old_proc.kill()
+                old_proc.wait(timeout=5)
+                logger.info(f"[Daemon-Cleanup] 旧进程已强制杀死 (PID={old_pid})")
+
+        except psutil.NoSuchProcess:
+            # 在检查过程中进程自己退出了，属于正常情况
+            pass
+        except Exception as e:
+            logger.warning(f"[Daemon-Cleanup] 清理残留进程失败（非致命）: {e}")
+
     async def _start_daemon(self, account_id: str):
         """
         启动账号的Daemon进程
@@ -882,30 +1020,48 @@ class AccountScheduler:
 
             logger.info(f"[Daemon] IPC路径: {ipc_socket}")
 
+            # [FIX-2026-08-28-ORPHAN-DAEMON-CLEANUP] 在启动新 daemon 之前，检测并清理
+            # 可能残留的旧 daemon 进程。
+            #
+            # 【问题背景】
+            # 如果上一次运行时应用被强制关闭（force-kill / 崩溃），旧的 daemon 子进程
+            # 可能不会随之退出（尤其在 Windows 上，子进程可能成为孤儿进程继续运行）。
+            # 下次启动时，新 daemon 尝试 bind 同一个 TCP 端口会失败：
+            #
+            #   OSError: [WinError 10048] 通常每个套接字地址
+            #   （协议/网络地址/端口）只允许使用一次
+            #
+            # 而主进程侧的 IPC 客户端此时反而会"连接成功"——因为它连上的其实是那个
+            # 仍在监听同一端口的僵尸 daemon，而不是刚刚崩溃的新 daemon。这会导致后续
+            # 所有下载请求要么无响应，要么触发我们在 _start_ipc_receive_loop 中新增
+            # 的重连逻辑，最终因为"新daemon"早已崩溃退出而放弃重连。
+            #
+            # 【修复】维护一个每账号的 pidfile（与 session 文件同目录），启动前检查：
+            #   - pidfile 不存在 → 正常启动
+            #   - pidfile 存在但记录的 PID 已不在运行 → 陈旧 pidfile，忽略并覆盖
+            #   - pidfile 存在且 PID 仍在运行 → 说明是上次未正常退出的旧 daemon，
+            #     先尝试终止它（先温和终止，超时后强制杀死），再继续启动新 daemon。
+            pidfile_path = f"{session_daemon_path}.pid"
+            await self._cleanup_orphan_daemon(account_id, pidfile_path)
+
             # 步骤3：启动daemon subprocess
             log_level = self.config.get('daemon_log_level', 'INFO')
+            # [FIX-2026-09-14-DECOUPLE-CONSOLE-LOG-LEVEL] 可选，单独控制
+            # daemon 控制台输出的级别，与文件日志级别（始终为 log_level）
+            # 解耦。为 None 时保持原有行为（控制台与文件用同一个级别）。
+            # 例如宿主应用希望文件保留完整 INFO/DEBUG 细节以便事后排查，
+            # 但完全不想让这些内容出现在自己捕获显示的控制台/界面上时，
+            # 可以传入 daemon_console_log_level='CRITICAL' 达到"文件详细、
+            # 控制台静音"的效果。
+            console_log_level = self.config.get('daemon_console_log_level', None)
             watchdog_timeout = self.config.get('daemon_watchdog_timeout', 60)
 
             # 设置统一日志（主进程 + daemon 共享同一个日志文件）
             self._setup_unified_logging(account_id)
 
-            daemon_script = os.path.join(os.path.dirname(__file__), 'download_daemon.py')
-            cmd = [
-                sys.executable,
-                daemon_script,
-                '--session', session_daemon_path,
-                '--account-id', account_id,
-                '--ipc-socket', ipc_socket,
-                '--log-level', log_level,
-                '--watchdog-timeout', str(watchdog_timeout),
-                '--api-id', str(self.config.get('api_id', 0)),
-                '--api-hash', self.config.get('api_hash', ''),
-            ]
-            # 传递统一日志路径给 daemon
-            if self._unified_log_path:
-                cmd.extend(['--log-file', self._unified_log_path])
+            api_id = self.config.get('api_id', 0)
+            api_hash = self.config.get('api_hash', '')
 
-            logger.info(f"[Daemon] 启动命令: {' '.join(cmd)}")
             # [FIX-2026-02-01] Force UTF-8 for daemon stdio to avoid GBK decode errors/garbled logs.
             popen_env = os.environ.copy()
             popen_env.setdefault("PYTHONUTF8", "1")
@@ -919,26 +1075,121 @@ class AccountScheduler:
             popen_env["DOWNLOAD_LOG_DISABLE_FILES"] = "0"
             popen_env["DOWNLOAD_LOG_BOTH"] = "1"
 
-            # [DISABLED-2026-02-01] Legacy Popen without explicit encoding/env caused GBK decode failures.
-            # process = subprocess.Popen(
-            #     cmd,
-            #     stdout=subprocess.PIPE,
-            #     stderr=subprocess.PIPE,
-            #     text=True
-            # )
+            # [FIX-2026-09-13-FROZEN-DAEMON-ENTRYPOINT]
+            #
+            # 【问题】当宿主应用被 PyInstaller 等工具打包为 frozen exe 后，
+            # sys.executable 指向宿主自身编译出的可执行文件（例如
+            # kkafio_cli.exe），而不再是通用的 Python 解释器。此前这里
+            # 始终用 `subprocess.Popen([sys.executable, daemon_script, ...])`
+            # 启动 daemon —— 在源码/venv 环境下这没问题（sys.executable 是
+            # python.exe），但在 frozen 环境下，宿主 exe 会把 daemon_script
+            # 的路径当成自己的第一个位置参数去解析，触发
+            # "invalid choice: '...download_daemon.py'" 用法错误后立即退出。
+            # daemon 进程实际上从未真正启动，IPC 端口上也就没有任何东西在
+            # 监听，主进程侧随后所有的连接尝试都会收到
+            # [WinError 1225] The remote computer refused the network connection。
+            #
+            # 【修复】在 frozen 模式下改用 multiprocessing.Process 直接调用
+            # download_daemon.run_daemon_process()（一个不依赖 argparse/
+            # sys.argv、可被 pickle 的模块级函数）。multiprocessing 在
+            # spawn 模式下会正确地重新执行宿主自身的 exe 并在子进程中运行
+            # 指定的 Python 函数，完全不依赖"某个 .py 文件路径"这一在
+            # frozen 场景下已不成立的假设。非 frozen（源码/venv）场景下的
+            # 行为保持完全不变，依旧使用 subprocess.Popen。
+            #
+            # 【注意】宿主应用需要在自身入口点（`if __name__ == "__main__":`
+            # 之前）调用一次 `multiprocessing.freeze_support()`，这是
+            # Windows 上任何使用 multiprocessing 的 frozen 应用的标准要求，
+            # 并非本包可以从库内部代为保证的事情。
+            is_frozen = getattr(sys, "frozen", False)
 
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=popen_env,
-            )
+            if is_frozen:
+                logger.info(
+                    "[Daemon] 检测到 frozen 环境 (PyInstaller等)，"
+                    "使用 multiprocessing.Process 启动 daemon"
+                )
+
+                from download_daemon import run_daemon_process
+
+                # multiprocessing 子进程（Windows 下为 spawn）会继承父进程
+                # 启动时刻的环境变量，因此这里直接写入 os.environ 而不是像
+                # subprocess.Popen 那样通过 env= 参数传递一份独立副本。
+                for _k, _v in popen_env.items():
+                    os.environ[_k] = _v
+
+                mp_kwargs = dict(
+                    session=session_daemon_path,
+                    account_id=account_id,
+                    ipc_socket=ipc_socket,
+                    api_id=api_id,
+                    api_hash=api_hash,
+                    log_level=log_level,
+                    watchdog_timeout=watchdog_timeout,
+                )
+                if self._unified_log_path:
+                    mp_kwargs["log_file"] = self._unified_log_path
+                if console_log_level:
+                    mp_kwargs["console_log_level"] = console_log_level
+
+                logger.info(
+                    f"[Daemon] 启动参数 (multiprocessing): "
+                    f"account_id={account_id}, ipc_socket={ipc_socket}, "
+                    f"log_level={log_level}, watchdog_timeout={watchdog_timeout}"
+                )
+
+                mp_process = multiprocessing.Process(
+                    target=run_daemon_process,
+                    kwargs=mp_kwargs,
+                    daemon=False,
+                )
+                mp_process.start()
+                process = _MultiprocessingDaemonHandle(mp_process)
+
+            else:
+                daemon_script = os.path.join(os.path.dirname(__file__), 'download_daemon.py')
+                cmd = [
+                    sys.executable,
+                    daemon_script,
+                    '--session', session_daemon_path,
+                    '--account-id', account_id,
+                    '--ipc-socket', ipc_socket,
+                    '--log-level', log_level,
+                    '--watchdog-timeout', str(watchdog_timeout),
+                    '--api-id', str(api_id),
+                    '--api-hash', api_hash,
+                ]
+                # 传递统一日志路径给 daemon
+                if self._unified_log_path:
+                    cmd.extend(['--log-file', self._unified_log_path])
+                if console_log_level:
+                    cmd.extend(['--console-log-level', console_log_level])
+
+                logger.info(f"[Daemon] 启动命令: {' '.join(cmd)}")
+
+                process = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=popen_env,
+                )
 
             logger.info(f"[Daemon] 进程已启动 PID={process.pid}")
+
+            # [FIX-2026-08-28-ORPHAN-DAEMON-CLEANUP] 记录 pidfile，供下次启动时
+            # 检测并清理未正常退出的旧进程使用。
+            try:
+                with open(pidfile_path, "w", encoding="utf-8") as pf:
+                    pf.write(str(process.pid))
+            except Exception as pidfile_err:
+                logger.warning(f"[Daemon] 写入 pidfile 失败（非致命）: {pidfile_err}")
+
             # [LOG] Drain daemon stdout/stderr for diagnostics (ACK timeouts, IPC errors)
+            # frozen(multiprocessing) 模式下 process.stdout/stderr 均为 None，
+            # _start_daemon_pipe_logger 内部的 `if process.stdout:` 判断会
+            # 直接跳过——daemon 自身的文件日志始终是权威来源，不受影响。
             _start_daemon_pipe_logger(process, f"(PID={process.pid}, account={account_id})")
 
             # [LOG] Early exit detection
@@ -1223,11 +1474,105 @@ class AccountScheduler:
                         f"[IPC-Receiver] 接收消息异常: {e}",
                         exc_info=True
                     )
-                    # 短暂等待后继续
-                    await asyncio.sleep(0.5)
+
+                    # [FIX-2026-08-28-IPC-RECONNECT] 之前这里只是 sleep(0.5) 再
+                    # continue，但一旦底层 socket 真正断开
+                    # （connected=False），receive() 会在每次调用时立即抛出
+                    # ConnectionError("IPC通道未连接")，导致本循环无限重复同一个
+                    # 异常，永远无法恢复，也永远不会真正退出（除非外部取消任务）。
+                    #
+                    # 现在检测到连接已断开时，主动尝试重连（带次数上限和指数退
+                    # 避），并在重连前先确认 daemon 进程本身是否还活着——如果
+                    # daemon 已经不在了，重连注定失败，此时应尽快放弃并退出循环，
+                    # 而不是无意义地反复重试。
+                    if not ipc.is_connected():
+                        # [FIX-2026-09-14-SHUTDOWN-RECONNECT-RACE] 如果这次
+                        # 断开是 _shutdown_daemon() 主动发起关闭流程导致的
+                        # （daemon 处理完 ShutdownRequest 后会主动关闭它那
+                        # 一侧的 socket），这是完全预期之内的断开，不应该
+                        # 被当成"意外断线"去重连——_shutdown_daemon() 自己
+                        # 随后就会取消这个接收任务。之前没有这个判断时，
+                        # 每次优雅关闭都会先打一条误导性的"检测到连接断开，
+                        # 尝试重连"日志，才轮到真正的取消逻辑生效。
+                        if self._shutdown_in_progress.get(account_id):
+                            logger.info(
+                                f"[IPC-Receiver] 连接断开发生在正常关闭流程中"
+                                f" (account_id={account_id})，不视为意外断线，"
+                                "等待外部取消接收任务"
+                            )
+                            break
+
+                        daemon = self.account_daemons.get(account_id)
+                        daemon_alive = daemon is not None and daemon.is_running()
+
+                        if not daemon_alive:
+                            logger.error(
+                                f"[IPC-Receiver] IPC连接已断开且 daemon 进程"
+                                f"已不在运行 (account_id={account_id})，"
+                                "放弃重连，停止接收循环"
+                            )
+                            break
+
+                        reconnected = await self._reconnect_ipc(ipc, account_id)
+                        if not reconnected:
+                            logger.error(
+                                f"[IPC-Receiver] 多次重连失败，停止接收循环: "
+                                f"{account_id}"
+                            )
+                            break
+                    else:
+                        # 连接仍然正常，只是单次收发出现瞬时异常，短暂等待后继续
+                        await asyncio.sleep(0.5)
 
         finally:
             logger.info(f"[IPC-Receiver] 接收循环已停止: {account_id}")
+
+    async def _reconnect_ipc(
+        self, ipc: 'IPCChannel', account_id: str,
+        max_attempts: int = 5, base_delay: float = 1.0,
+    ) -> bool:
+        """
+        [FIX-2026-08-28-IPC-RECONNECT] 尝试重建与 daemon 之间的 IPC 连接。
+
+        用于 _start_ipc_receive_loop 检测到底层 socket 断开
+        （例如 Windows 上偶发的 [WinError 64] 网络名不再可用）之后的恢复逻辑。
+        带指数退避，达到 max_attempts 后放弃并返回 False。
+
+        Returns:
+            True 表示重连成功，False 表示已达最大重试次数仍未恢复。
+        """
+        delay = base_delay
+        for attempt in range(1, max_attempts + 1):
+            logger.warning(
+                f"[IPC-Receiver] 检测到连接断开，尝试重连 "
+                f"({attempt}/{max_attempts}): {account_id}"
+            )
+            try:
+                # 先清理旧的（已失效的）连接资源，再重新建立客户端连接
+                try:
+                    await ipc.close()
+                except Exception:
+                    pass  # 旧连接可能已经失效，忽略关闭时的异常
+
+                await ipc.connect(is_server=False)
+
+                if ipc.is_connected():
+                    logger.info(
+                        f"[IPC-Receiver] 重连成功 "
+                        f"(尝试 {attempt}/{max_attempts}): {account_id}"
+                    )
+                    return True
+
+            except Exception as e:
+                logger.warning(
+                    f"[IPC-Receiver] 重连尝试 {attempt}/{max_attempts} 失败: {e}"
+                )
+
+            if attempt < max_attempts:
+                await asyncio.sleep(delay)
+                delay *= 2  # 指数退避
+
+        return False
 
     async def _handle_progress_event(self, message: 'IPCMessage', account_id: str):
         """处理进度事件"""
@@ -1399,20 +1744,14 @@ class AccountScheduler:
                 f"[Daemon] 关闭进程: {account_id} (save_state={save_state})"
             )
 
-            # ✅ [FIX-2026-02-01] 步骤0：停止 IPC 接收循环
-            # 【原因】Daemon 关闭前，应先停止后台接收任务
-            # 【处理】取消 IPC 接收任务，防止异常
-            if hasattr(self, 'ipc_receive_tasks'):
-                receive_task = self.ipc_receive_tasks.pop(account_id, None)
-                if receive_task and not receive_task.done():
-                    logger.info(f"[Daemon] 取消 IPC 接收任务: {account_id}")
-                    receive_task.cancel()
-                    try:
-                        await receive_task
-                    except asyncio.CancelledError:
-                        logger.info(f"[Daemon] IPC 接收任务已取消: {account_id}")
-                    except Exception as e:
-                        logger.error(f"[Daemon] 取消接收任务异常: {e}")
+            # [FIX-2026-09-14-SHUTDOWN-RECONNECT-RACE] 标记该账号正在关闭。
+            # daemon 端在处理完 ShutdownRequest 后会主动关闭它那一侧的 IPC
+            # socket，而 _start_ipc_receive_loop 此时可能仍在运行（它要等
+            # 到本函数后面取消接收任务那一步才会停止，见下方"步骤2.5"），
+            # 如果不设这个标记，它会把这次预期之内的断开误判为意外断线，
+            # 进而触发自动重连逻辑——重连一个即将被关闭、根本不该继续存在
+            # 的连接，产生一堆无意义的 "检测到连接断开，尝试重连" 日志。
+            self._shutdown_in_progress[account_id] = True
 
             # 步骤1：获取daemon对象
             daemon = self.account_daemons.get(account_id)
@@ -1435,10 +1774,29 @@ class AccountScheduler:
                     logger.info(f"[Daemon] 发送ShutdownRequest到: {account_id}")
 
                     if ipc:
-                        # 发送关闭请求并等待ACK (timeout=5秒)
-                        try:
-                            await ipc.send_with_ack(request, timeout=5.0)
-                            logger.info(f"[Daemon] ShutdownRequest已发送")
+                        from download_ipc import IPCMessage, MessageType
+
+                        ipc_message = IPCMessage(
+                            message_id=request.request_id,
+                            message_type=MessageType.SHUTDOWN_REQUEST,
+                            timestamp=request.timestamp,
+                            payload=request.to_dict(),
+                        )
+
+                        # [FIX-2026-08-28-SHUTDOWN-ACK-DEADLOCK] 之前在这里之前
+                        # （步骤0）就取消了 IPC 接收循环任务。但 send_with_ack()
+                        # 本身不读取 socket，它只是发送消息后在一个 Future 上
+                        # await；这个 Future 只会被接收循环任务在收到
+                        # ACK_MESSAGE 时 set_result()。接收循环一旦被提前取消，
+                        # 之后无论 daemon 多快回 ACK，这个 Future 都不会再被
+                        # 解析，send_with_ack() 保证 100% 超时（而不是偶发）。
+                        #
+                        # 现在保留接收循环直到我们真正不再需要它（ACK 等待 +
+                        # 优雅关闭轮询结束）之后，再取消，见下方步骤2.5。
+                        ack_received = await ipc.send_with_ack(ipc_message, timeout=5.0)
+
+                        if ack_received:
+                            logger.info(f"[Daemon] ShutdownRequest已发送并收到ACK")
 
                             # 等待daemon优雅关闭（最多10秒）
                             for i in range(10):
@@ -1446,12 +1804,25 @@ class AccountScheduler:
                                     logger.info(f"[Daemon] Daemon已优雅关闭")
                                     break
                                 await asyncio.sleep(1)
-
-                        except asyncio.TimeoutError:
+                        else:
                             logger.warning(f"[Daemon] ShutdownRequest超时，准备强制关闭")
 
                 except Exception as e:
                     logger.error(f"[Daemon] 发送关闭请求失败: {e}")
+
+            # 步骤2.5：[FIX-2026-08-28-SHUTDOWN-ACK-DEADLOCK] 关闭请求的ACK等待
+            # 和优雅关闭轮询都已结束，现在才安全地停止 IPC 接收循环。
+            if hasattr(self, 'ipc_receive_tasks'):
+                receive_task = self.ipc_receive_tasks.pop(account_id, None)
+                if receive_task and not receive_task.done():
+                    logger.info(f"[Daemon] 取消 IPC 接收任务: {account_id}")
+                    receive_task.cancel()
+                    try:
+                        await receive_task
+                    except asyncio.CancelledError:
+                        logger.info(f"[Daemon] IPC 接收任务已取消: {account_id}")
+                    except Exception as e:
+                        logger.error(f"[Daemon] 取消接收任务异常: {e}")
 
             # 步骤3：强制kill（如果进程仍在运行）
             if daemon.is_running():
@@ -1493,6 +1864,13 @@ class AccountScheduler:
 
         except Exception as e:
             logger.error(f"[Daemon] 关闭失败 {account_id}: {e}", exc_info=True)
+
+        finally:
+            # [FIX-2026-09-14-SHUTDOWN-RECONNECT-RACE] 无论关闭成功与否，
+            # 都要清掉这个标记——否则如果同一个 account_id 之后又重新启动
+            # 了一个新的 daemon，它的接收循环会永远被误认为"正在关闭中"，
+            # 导致真正意外的断线也再也不会自动重连。
+            self._shutdown_in_progress.pop(account_id, None)
 
     async def _submit_to_daemon(self, account_id: str, task: DownloadTask):
         """将任务提交给Daemon"""

@@ -113,6 +113,9 @@ class DaemonCore:
         self._tasks_lock = asyncio.Lock()
         # [FIX-CANCEL-2026-02-16] 每个任务的取消事件
         self._cancel_events: Dict[str, asyncio.Event] = {}  # request_id -> cancel_event
+        # [FIX-2026-08-28-SHUTDOWN-CANCEL] request_id -> asyncio.Task，用于优雅
+        # 关闭时实际等待下载任务退出，而不仅仅是设置取消事件后就不管了。
+        self._download_tasks: Dict[str, asyncio.Task] = {}
 
         # 启动时间
         self.start_time = time.time()
@@ -415,7 +418,18 @@ class DaemonCore:
             if message_type == MessageType.DOWNLOAD_REQUEST:
                 # [FIX-CANCEL-2026-02-16] 用 create_task 替代 await，避免阻塞主循环
                 # 阻塞主循环会导致无法接收后续的取消/心跳/关闭消息
-                asyncio.create_task(self._handle_download_request(message))
+                #
+                # [FIX-2026-08-28-SHUTDOWN-CANCEL] 保存 Task 引用，供
+                # _handle_shutdown_request 在关闭时实际等待任务退出使用
+                # （此前只是 fire-and-forget，下载任务在优雅关闭后仍会
+                # 在后台继续运行，直到自然完成或被强制 kill 进程打断）。
+                dl_request_id = message.payload.get("request_id")
+                dl_task = asyncio.create_task(self._handle_download_request(message))
+                if dl_request_id:
+                    self._download_tasks[dl_request_id] = dl_task
+                    dl_task.add_done_callback(
+                        lambda t, rid=dl_request_id: self._download_tasks.pop(rid, None)
+                    )
 
             elif message_type == MessageType.CANCEL_DOWNLOAD_REQUEST:
                 # [FIX-CANCEL-2026-02-16] 处理取消请求
@@ -576,6 +590,9 @@ class DaemonCore:
                 "msg_id": request.msg_id,
                 "save_path": request.save_path,
             }
+            # [FIX-2026-08-28-PERSISTENT-DC-POOL] 有新任务到达，取消任何
+            # 待触发的 DC 连接池空闲清理，确保该任务能复用现有连接。
+            self._cancel_pending_dc_pool_cleanup()
             self.state = DaemonState.DOWNLOADING
             download_start = time.time()
 
@@ -700,6 +717,9 @@ class DaemonCore:
             "total_parts": 0,
             "temp_path": "",
         }
+        # [FIX-2026-08-28-PERSISTENT-DC-POOL] 有新任务到达，取消任何
+        # 待触发的 DC 连接池空闲清理，确保该任务能复用现有连接。
+        self._cancel_pending_dc_pool_cleanup()
         # [FIX-CANCEL-2026-02-16] 创建取消事件
         self._cancel_events[request_id] = asyncio.Event()
 
@@ -1505,7 +1525,7 @@ class DaemonCore:
         return clients
 
     async def _cleanup_client_pool(self, clients: list):
-        """清理连接池（包括主池连接 + 全局 DC 专用连接池）"""
+        """清理连接池（仅主池连接；全局 DC 专用连接池改为惰性清理，见 _schedule_dc_pool_idle_cleanup）"""
         # 1. 断开主池连接
         for client in clients:
             if client != self.client:  # 不要关闭主客户端
@@ -1514,13 +1534,64 @@ class DaemonCore:
                 except Exception:
                     pass
 
-        # 2. [FIX-2026-02-14-ZOMBIE-DC] 清理全局 DC 专用连接池，防止僵尸连接
-        #    销毁重建策略下，下载完成后不应有任何残留 DC 连接
-        try:
-            from download_pool import cleanup_global_dc_pools
-            await cleanup_global_dc_pools()
-        except Exception as dc_err:
-            logger.warning(f"[Cleanup] DC 连接池清理失败（非致命）: {dc_err}")
+        # 2. [FIX-2026-08-28-PERSISTENT-DC-POOL] 不再于每次任务完成后立即销毁
+        #    全局 DC 专用连接池。销毁重建策略虽然能避免僵尸连接，但代价是
+        #    每个文件都要重新付出一次完整的跨 DC 握手开销（导出/导入授权 +
+        #    4 条连接，实测约 8~9 秒），在批量下载场景下是主要瓶颈。
+        #
+        #    新策略：
+        #      - 只要 daemon 仍有其他活跃任务（self.active_tasks 非空），
+        #        DC 连接池必然还会被用到，直接跳过清理。
+        #      - 当 daemon 变为空闲（没有活跃任务）时，不要立即清理，而是
+        #        安排一个短暂的宽限期（_DC_POOL_IDLE_GRACE_SECONDS）。如果
+        #        宽限期内又有新任务用到同一个 DC 连接池，清理会被取消，
+        #        连接得以复用；如果宽限期内始终没有新任务，才真正断开，
+        #        避免真正的僵尸连接常驻。
+        if self.active_tasks:
+            logger.info(
+                f"[Cleanup] 仍有 {len(self.active_tasks)} 个活跃任务，"
+                "保留全局 DC 连接池以供复用"
+            )
+            return
+
+        self._schedule_dc_pool_idle_cleanup()
+
+    # [FIX-2026-08-28-PERSISTENT-DC-POOL] 全局 DC 连接池空闲宽限期（秒）。
+    # 宽限期内若有新下载任务到达，会复用现有连接池，跳过约 8~9 秒的跨 DC
+    # 握手开销；宽限期结束后仍无新任务，才真正释放连接，避免僵尸连接常驻。
+    _DC_POOL_IDLE_GRACE_SECONDS = 90
+
+    def _cancel_pending_dc_pool_cleanup(self):
+        """取消尚未触发的 DC 连接池空闲清理任务（若存在）。"""
+        existing = getattr(self, "_dc_pool_cleanup_task", None)
+        if existing is not None and not existing.done():
+            existing.cancel()
+
+    def _schedule_dc_pool_idle_cleanup(self):
+        """安排（或重置）一次延迟的全局 DC 连接池清理任务。"""
+        # 取消上一次尚未触发的清理任务（例如两次下载之间又提交了新任务）
+        self._cancel_pending_dc_pool_cleanup()
+
+        async def _delayed_cleanup():
+            try:
+                await asyncio.sleep(self._DC_POOL_IDLE_GRACE_SECONDS)
+            except asyncio.CancelledError:
+                return
+            # 再次确认 daemon 仍然空闲（宽限期内可能有新任务到达并已完成）
+            if self.active_tasks:
+                logger.info("[Cleanup] 宽限期结束时发现新任务，取消 DC 连接池清理")
+                return
+            try:
+                from download_pool import cleanup_global_dc_pools
+                logger.info(
+                    f"[Cleanup] 空闲 {self._DC_POOL_IDLE_GRACE_SECONDS}s 无新任务，"
+                    "清理全局 DC 连接池"
+                )
+                await cleanup_global_dc_pools()
+            except Exception as dc_err:
+                logger.warning(f"[Cleanup] DC 连接池清理失败（非致命）: {dc_err}")
+
+        self._dc_pool_cleanup_task = asyncio.create_task(_delayed_cleanup())
 
     async def _send_event(self, message_type: 'MessageType', payload: Dict[str, Any]):
         """发送事件到主进程"""
@@ -1703,10 +1774,55 @@ class DaemonCore:
             f"[Shutdown] 收到关闭请求 (save_state={request.save_state})"
         )
 
-        # 标记关闭
+        # 标记关闭：阻止主循环继续接收新的 IPC 消息 / 提交新任务
         self.shutdown_requested = True
 
-        # 如果需要保存状态
+        # [FIX-2026-08-28-SHUTDOWN-CANCEL] 此前这里只是设置了 shutdown_requested
+        # 标志并保存 checkpoint，从未真正取消正在运行的下载任务 —— 而
+        # shutdown_requested 只在 run() 的顶层 IPC 接收循环中被检查，与已经通过
+        # asyncio.create_task() 独立运行的下载 WorkerPool 毫无关联。结果是：
+        # 优雅关闭请求发出后，正在下载的文件会在后台继续跑，直到自然完成，
+        # 或者被主进程那边等待超时后的强制 kill 进程打断——两种情况都不是
+        # "优雅关闭"应有的行为。
+        #
+        # 现在复用 _handle_cancel_request 中已经验证可用的取消机制
+        # （cancel_event.set() + WorkerPool.cancel()），对 active_tasks 中的
+        # 每一个任务发起取消，然后实际 await 对应的下载 Task（存于
+        # self._download_tasks），确保 worker 真正退出之后，再保存最终的
+        # checkpoint 状态。
+        if self.active_tasks:
+            logger.info(
+                f"[Shutdown] 取消 {len(self.active_tasks)} 个正在运行的下载任务..."
+            )
+            for request_id, task_info in list(self.active_tasks.items()):
+                cancel_event = self._cancel_events.get(request_id)
+                if cancel_event:
+                    cancel_event.set()
+
+                wp = task_info.get("worker_pool")
+                if wp and hasattr(wp, "cancel"):
+                    wp.cancel()
+
+            # 等待所有下载 Task 真正退出（有超时保护，避免关闭流程被卡住）
+            pending_tasks = [
+                t for t in self._download_tasks.values() if not t.done()
+            ]
+            if pending_tasks:
+                logger.info(
+                    f"[Shutdown] 等待 {len(pending_tasks)} 个下载任务退出"
+                    "（最多10秒）..."
+                )
+                done, pending = await asyncio.wait(
+                    pending_tasks, timeout=10.0
+                )
+                if pending:
+                    logger.warning(
+                        f"[Shutdown] {len(pending)} 个下载任务未能在超时内退出，"
+                        "继续关闭流程（checkpoint 中的进度可能略微落后于实际状态）"
+                    )
+
+        # 如果需要保存状态（此时任务已停止或已超时放弃等待，checkpoint 反映
+        # 尽可能接近最终的完成状态）
         if request.save_state:
             await self.save_checkpoints()
 
@@ -1830,6 +1946,19 @@ class DaemonCore:
                 except Exception as e:
                     logger.debug(f"[Shutdown] tracked client disconnect failed: {e}")
             self._tracked_clients.clear()
+
+            # 步骤3.5：[FIX-2026-08-28-PERSISTENT-DC-POOL] daemon 真正关闭时，
+            # 全局 DC 专用连接池不会再被任何任务复用，在此处一次性清理，
+            # 同时取消尚未触发的空闲清理定时任务（避免重复清理/异常）。
+            pending_dc_cleanup = getattr(self, "_dc_pool_cleanup_task", None)
+            if pending_dc_cleanup is not None and not pending_dc_cleanup.done():
+                pending_dc_cleanup.cancel()
+            try:
+                from download_pool import cleanup_global_dc_pools
+                logger.info("[Shutdown] 清理全局 DC 连接池...")
+                await cleanup_global_dc_pools()
+            except Exception as dc_err:
+                logger.warning(f"[Shutdown] DC 连接池清理失败（非致命）: {dc_err}")
 
             # 步骤4：关闭 CheckpointManager
             if self.checkpoint_manager:
